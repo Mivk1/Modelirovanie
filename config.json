@@ -1,0 +1,42 @@
+{
+  "input": {
+    "file_name": "DepthMap_10.dat",
+    "normalize_mesh": true,
+    "scale": 1.0
+  },
+  "output": {
+    "file_name": "out.amf",
+    "format": "amf"
+  },
+  "render": {
+    "bmp_file_name": "render_torrance_sparrow.bmp",
+    "width": 800,
+    "height": 600,
+    "background": [ 0.08, 0.08, 0.10 ],
+    "gamma": 2.2
+  },
+  "reflection_model": {
+    "type": "torrance_sparrow",
+    "ambient": 0.12,
+    "diffuse_color": [ 0.75, 0.72, 0.68 ],
+    "specular_color": [ 1.0, 1.0, 1.0 ],
+    "kd": 0.85,
+    "ks": 0.45,
+    "shininess": 64.0,
+    "roughness": 0.25,
+    "fresnel_f0": 0.04
+  },
+  "light": {
+    "direction": [ 0.5, 0.6, 0.8 ],
+    "intensity": 1.0,
+    "color": [ 1.0, 1.0, 1.0 ]
+  },
+  "camera": {
+    "position": [ 0.0, 0.0, 3.2 ],
+    "target": [ 0.0, 0.0, 0.0 ],
+    "up": [ 0.0, 1.0, 0.0 ],
+    "fov_deg": 45.0,
+    "near": 0.1,
+    "far": 100.0
+  }
+}
