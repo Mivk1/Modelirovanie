@@ -1,0 +1,275 @@
+#include <GL/freeglut.h>
+#include <cstdio>
+#include <cstdint>
+#include <cmath>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <iostream>
+#include <algorithm>
+
+using namespace std;
+
+//путь к файлам 
+static const string DEFAULT_INPUT =
+R"(C:\Users\Nina\Documents\Лабы\4 курс\Моделирование сцен\DepthMap_10.dat)";
+
+// Знак оси Z
+static const double Z_SIGN = 1.0;
+
+// данные 
+static int H = 0, W = 0;
+static vector<double> depth; // H*W значений
+static vector<int> vertIndex; // индекс вершины для ячейки
+static vector<float> verts; // x,y,z подряд
+static vector<float> norms; // нормали вершин
+static vector<unsigned int> faces; // тройки индексов (с 0)
+
+//параметры вида 
+static float rotX = -20.f, rotY = 0.f, zoom = 1.f;
+static float cx = 0, cy = 0, cz = 0, sc = 1;
+static bool wireframe = false;
+static int lastX = 0, lastY = 0;
+static bool dragging = false;
+
+// Чтение карты глубины 
+bool readDepthMap(const string& path)
+{
+    ifstream f(path, ios::binary);
+    if (!f) { cerr << "Не удалось открыть файл: " << path << endl; return false; }
+
+    f.seekg(0, ios::end);
+    uint64_t size = (uint64_t)f.tellg();
+    f.seekg(0, ios::beg);
+
+    uint64_t headerBytes = 0;
+    int h = 0, w = 0;
+
+    if (size >= 16) {
+        double dh, dw;
+        f.read((char*)&dh, 8);
+        f.read((char*)&dw, 8);
+        if (dh > 0 && dw > 0 && dh < 1e5 && dw < 1e5 &&
+            dh == floor(dh) && dw == floor(dw) &&
+            16 + (uint64_t)dh * (uint64_t)dw * 8 == size) {
+            h = (int)dh; w = (int)dw; headerBytes = 16;
+        }
+    }
+    if (!headerBytes && size >= 8) {
+        f.clear(); f.seekg(0, ios::beg);
+        int32_t ih, iw;
+        f.read((char*)&ih, 4);
+        f.read((char*)&iw, 4);
+        if (ih > 0 && iw > 0 &&
+            8 + (uint64_t)ih * (uint64_t)iw * 8 == size) {
+            h = ih; w = iw; headerBytes = 8;
+        }
+    }
+    if (!headerBytes) {
+        cerr << "Формат заголовка не распознан (размер файла " << size << " байт)." << endl;
+        return false;
+    }
+
+    H = h; W = w;
+    depth.resize((size_t)H * W);
+    f.clear();
+    f.seekg((streamoff)headerBytes, ios::beg);
+    f.read((char*)depth.data(), (streamsize)depth.size() * sizeof(double));
+    if (!f) { cerr << "Ошибка чтения массива данных." << endl; return false; }
+
+    cout << "Height = " << H << ", Width = " << W
+        << " (заголовок " << headerBytes << " байт)" << endl;
+    return true;
+}
+
+//Построение сетки
+void buildMesh()
+{
+    vertIndex.assign((size_t)H * W, -1);
+    verts.clear(); faces.clear();
+
+    // вершины: значение 0 считается что "нет данных"
+    for (int r = 0; r < H; ++r)
+        for (int c = 0; c < W; ++c) {
+            double d = depth[(size_t)r * W + c];
+            if (d == 0.0 || !isfinite(d)) continue;
+            vertIndex[(size_t)r * W + c] = (int)(verts.size() / 3);
+            verts.push_back((float)c);
+            verts.push_back((float)(H - 1 - r));
+            verts.push_back((float)(Z_SIGN * d));
+        }
+
+    // грани: два треугольника на ячейку, если все вершины существуют
+    for (int r = 0; r + 1 < H; ++r)
+        for (int c = 0; c + 1 < W; ++c) {
+            int a = vertIndex[(size_t)r * W + c];
+            int b = vertIndex[(size_t)(r + 1) * W + c];
+            int cc = vertIndex[(size_t)r * W + c + 1];
+            int d = vertIndex[(size_t)(r + 1) * W + c + 1];
+            if (a >= 0 && b >= 0 && cc >= 0) {
+                faces.push_back(a); faces.push_back(b); faces.push_back(cc);
+            }
+            if (cc >= 0 && b >= 0 && d >= 0) {
+                faces.push_back(cc); faces.push_back(b); faces.push_back(d);
+            }
+        }
+
+    // нормали вершин (усреднение нормалей граней)
+    norms.assign(verts.size(), 0.f);
+    for (size_t i = 0; i < faces.size(); i += 3) {
+        unsigned i0 = faces[i], i1 = faces[i + 1], i2 = faces[i + 2];
+        const float* p0 = &verts[i0 * 3];
+        const float* p1 = &verts[i1 * 3];
+        const float* p2 = &verts[i2 * 3];
+        float u[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+        float v[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+        float n[3] = { u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0] };
+        for (unsigned idx : { i0, i1, i2 })
+            for (int k = 0; k < 3; ++k) norms[idx * 3 + k] += n[k];
+    }
+    for (size_t i = 0; i < norms.size(); i += 3) {
+        float l = sqrt(norms[i] * norms[i] + norms[i + 1] * norms[i + 1] + norms[i + 2] * norms[i + 2]);
+        if (l > 1e-12f) { norms[i] /= l; norms[i + 1] /= l; norms[i + 2] /= l; }
+    }
+
+    // центр и масштаб для отображения
+    if (!verts.empty()) {
+        float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f };
+        for (size_t i = 0; i < verts.size(); i += 3)
+            for (int k = 0; k < 3; ++k) {
+                mn[k] = min(mn[k], verts[i + k]);
+                mx[k] = max(mx[k], verts[i + k]);
+            }
+        cx = (mn[0] + mx[0]) / 2; cy = (mn[1] + mx[1]) / 2; cz = (mn[2] + mx[2]) / 2;
+        float ext = max({ mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2] });
+        sc = ext > 0 ? 2.0f / ext : 1.f;
+        cout << "Диапазон глубины: " << mn[2] << " .. " << mx[2] << endl;
+    }
+    cout << "Вершин: " << verts.size() / 3 << ", треугольников: " << faces.size() / 3 << endl;
+}
+
+//экспорт в .obj
+bool exportObj(const string& path)
+{
+    ofstream o(path);
+    if (!o) { cerr << "Не удалось создать: " << path << endl; return false; }
+
+    o << "# Depth map -> OBJ, variant 10\n";
+    o << "# Height = " << H << ", Width = " << W << "\n";
+    o << "o DepthMapSurface\n";
+    for (size_t i = 0; i < verts.size(); i += 3)
+        o << "v " << verts[i] << " " << verts[i + 1] << " " << verts[i + 2] << "\n";
+    for (size_t i = 0; i < norms.size(); i += 3)
+        o << "vn " << norms[i] << " " << norms[i + 1] << " " << norms[i + 2] << "\n";
+    for (size_t i = 0; i < faces.size(); i += 3) {
+        unsigned a = faces[i] + 1, b = faces[i + 1] + 1, c = faces[i + 2] + 1; // в .obj индексы с 1
+        o << "f " << a << "//" << a << " " << b << "//" << b << " " << c << "//" << c << "\n";
+    }
+    cout << "Экспортировано в: " << path << endl;
+    return true;
+}
+
+// визуализация OpenGL
+void display()
+{
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    gluLookAt(0, 0, 4, 0, 0, 0, 0, 1, 0);
+    glRotatef(rotX, 1, 0, 0);
+    glRotatef(rotY, 0, 1, 0);
+    glScalef(sc * zoom, sc * zoom, sc * zoom);
+    glTranslatef(-cx, -cy, -cz);
+
+    glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+    glColor3f(0.75f, 0.8f, 0.95f);
+
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_NORMAL_ARRAY);
+    glVertexPointer(3, GL_FLOAT, 0, verts.data());
+    glNormalPointer(GL_FLOAT, 0, norms.data());
+    glDrawElements(GL_TRIANGLES, (GLsizei)faces.size(), GL_UNSIGNED_INT, fac-es.data());
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+
+    glutSwapBuffers();
+}
+
+void reshape(int w, int h)
+{
+    if (h == 0) h = 1;
+    glViewport(0, 0, w, h);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(45.0, (double)w / h, 0.1, 100.0);
+}
+
+void mouse(int button, int state, int x, int y)
+{
+    if (button == GLUT_LEFT_BUTTON) {
+        dragging = (state == GLUT_DOWN);
+        lastX = x; lastY = y;
+    }
+}
+
+void motion(int x, int y)
+{
+    if (!dragging) return;
+    rotY += (x - lastX) * 0.5f;
+    rotX += (y - lastY) * 0.5f;
+    lastX = x; lastY = y;
+    glutPostRedisplay();
+}
+
+void wheel(int, int dir, int, int)
+{
+    zoom *= (dir > 0) ? 1.1f : 0.9f;
+    glutPostRedisplay();
+}
+
+void keyboard(unsigned char key, int, int)
+{
+    if (key == 27) exit(0);
+    if (key == 'w' || key == 'W') { wireframe = !wireframe; glutPostRedisplay(); }
+}
+
+int main(int argc, char** argv)
+{
+    SetConsoleOutputCP(1251);
+
+    string input = (argc > 1) ? argv[1] : DEFAULT_INPUT;
+
+    if (!readDepthMap(input)) { system("pause"); return 1; }
+    buildMesh();
+
+    // выходной файл рядом с исходным
+    string output = input;
+    size_t dot = output.find_last_of('.');
+    if (dot != string::npos) output = output.substr(0, dot);
+    output += ".obj";
+    exportObj(output);
+
+    glutInit(&argc, argv);
+    glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH);
+    glutInitWindowSize(900, 700);
+    glutCreateWindow("Depth map -> 3D (variant 10, .obj)");
+
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_NORMALIZE);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_LIGHT0);
+    glEnable(GL_COLOR_MATERIAL);
+    glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+    GLfloat lpos[] = { 0.f, 0.f, 1.f, 0.f };
+    glLightfv(GL_LIGHT0, GL_POSITION, lpos);
+    glClearColor(0.1f, 0.1f, 0.12f, 1.f);
+
+    glutDisplayFunc(display);
+    glutReshapeFunc(reshape);
+    glutMouseFunc(mouse);
+    glutMotionFunc(motion);
+    glutMouseWheelFunc(wheel);
+    glutKeyboardFunc(keyboard);
+    glutMainLoop();
+    return 0;
+}
